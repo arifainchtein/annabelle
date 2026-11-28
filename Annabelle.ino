@@ -2522,6 +2522,9 @@ void showChinampaPage1() {
     display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
     display.println(" !! SUMP FULL !!     ");
     display.setTextColor(SSD1306_WHITE);
+  } else if (chinampaData.alertcode == 15) {
+    // chinampa.ino ALERT_SUMP_HIGH_HOLDING (2026-11-29): solenoid held closed, not yet long enough for 10
+    display.println("Alrt:Sump high,held");
   } else if (chinampaData.alertcode == CHINAMPA_ALERT_TEST) {
     display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
     display.println(" !! TEST ALERT !!    ");
