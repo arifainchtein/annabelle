@@ -33,11 +33,13 @@ var CARD_TYPES = {
     12: { name: "Sample", checksum: true, sample: true }
 };
 
-// Gloria's pump bits (noteGloriaDataPacket): 1 on, 2 AUTO, 4 dry-run fault, 8 emergency switch open
+// Gloria's pump bits (noteGloriaDataPacket): 1 on, 2 AUTO, 4 dry-run fault, 8 emergency switch open,
+// 16 battery at or above its alarm temperature (2026-12-10)
 function pumpText(v) {
     var t = (v & 1 ? "ON" : "off") + ", " + (v & 2 ? "AUTO" : "MANUAL");
     if (v & 4) t += ', <span class="bad">stopped: no flow</span>';
     if (v & 8) t += ', <span class="bad">emergency switch open</span>';
+    if (v & 16) t += ', <span class="bad">BATTERY TOO HOT</span>';
     return t;
 }
 

@@ -716,7 +716,7 @@ void noteGloriaPacket(const GloriaTankFlowPumpData &d, bool ok) {
 // Gloria solar pump controller (GloriaData, 2026-11-26) - CARD_GLORIA_PUMP, telepathons.js type 11
 void noteGloriaDataPacket(const GloriaData &d, bool ok) {
   float v[] = { d.batteryVoltage, d.batteryCurrentMa, d.solarVoltage, d.solarCurrentMa,
-                (float)(d.pumpOn | (d.autoMode << 1) | (d.pumpFault << 2) | (d.emergencyOpen << 3)),
+                (float)(d.pumpOn | (d.autoMode << 1) | (d.pumpFault << 2) | (d.emergencyOpen << 3) | (d.batteryHot << 4)),
                 d.flowRateLpm, d.flowTotalLitres, clockOffset(d.secondsTime), d.sleepTime };
   static_assert(sizeof(v) / sizeof(v[0]) <= CARD_VALUES, "more values than a HeardCard holds");
   nextCardVia = viaFromSentBy(d.sentbyarray);

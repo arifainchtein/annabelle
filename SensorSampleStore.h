@@ -17,7 +17,8 @@
 #include <ModbusSensorBus.h>
 #include "DeviceSerial.h"
 
-#define SAMPLE_STORE_SIZE 48
+// 12, was 48 (v25): 48 x ~124 B took ~6 KB of a heap with ~13 KB left, and the web page crashed her (2026-12-10)
+#define SAMPLE_STORE_SIZE 12
 #define GLORIA_PI_PENDING 8
 
 static inline void printCleanName(Print &out, const char *s, size_t n) {
@@ -211,7 +212,8 @@ public:
   // GloriaDataDeserializer#1#devicename#shortname#serial#secondsTime#batteryV#batterymA#solarV#solarmA#
   //   runtimeH#overnightmAh#temperature#batteryTemperature#rtcBatV#chemistry#rssi#snr#operatingStatus#sleep#
   //   wifiStatus#opMode#relay#pumpOn#auto#pumpFault#emergencyOpen#pumpReason#flowLpm#flowTotalL#sensors#
-  //   sensorsMissing#latitude#longitude#altitude#
+  //   sensorsMissing#latitude#longitude#altitude#batteryHot#batteryAlarmC#
+  // (batteryHot, batteryAlarmC added 2026-12-10 at the end: the Pi only rejects a line with too few tokens)
   int pushPendingToSerial(Print &out) {
     int sent = 0;
     while (q) {
@@ -259,6 +261,8 @@ public:
       out.print('#'); out.print(d.latitude, 7);
       out.print('#'); out.print(d.longitude, 7);
       out.print('#'); out.print(d.altitude, 1);
+      out.print('#'); out.print(d.batteryHot);
+      out.print('#'); out.print(d.batteryAlarmC, 1);
       out.println('#');
       sent++;
     }
