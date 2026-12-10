@@ -69,7 +69,7 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 //      LoRa, resent until Chinampa reports no pause), and the pause shown inverted on the OLED like the USB
 //      jumper warning (also code 10, sump full); "Send test alert" (DEVICE_COMMAND_TEST_ALERT, code 14 for 5 min,
 //      the pump keeps running). Needs the web page (data/) uploaded too.
-const int firmwareVersion = 23;   // = the GitHub release (23: Chinampa Clear pause, 2026-11-23)
+const int firmwareVersion = 28;   // = the GitHub release (28: GloriaData chargeStage relayed to the Pi, 2026-12-10)
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 
 // Display settings for 2.4" SSD1309 — same OLED hardware as Paula

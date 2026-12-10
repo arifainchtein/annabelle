@@ -212,8 +212,8 @@ public:
   // GloriaDataDeserializer#1#devicename#shortname#serial#secondsTime#batteryV#batterymA#solarV#solarmA#
   //   runtimeH#overnightmAh#temperature#batteryTemperature#rtcBatV#chemistry#rssi#snr#operatingStatus#sleep#
   //   wifiStatus#opMode#relay#pumpOn#auto#pumpFault#emergencyOpen#pumpReason#flowLpm#flowTotalL#sensors#
-  //   sensorsMissing#latitude#longitude#altitude#batteryHot#batteryAlarmC#
-  // (batteryHot, batteryAlarmC added 2026-12-10 at the end: the Pi only rejects a line with too few tokens)
+  //   sensorsMissing#latitude#longitude#altitude#batteryHot#batteryAlarmC#chargeStage#
+  // (batteryHot, batteryAlarmC, chargeStage added 2026-12-10 at the end: the Pi only rejects a line with too few tokens)
   int pushPendingToSerial(Print &out) {
     int sent = 0;
     while (q) {
@@ -263,6 +263,7 @@ public:
       out.print('#'); out.print(d.altitude, 1);
       out.print('#'); out.print(d.batteryHot);
       out.print('#'); out.print(d.batteryAlarmC, 1);
+      out.print('#'); out.print(d.chargeStage);
       out.println('#');
       sent++;
     }
