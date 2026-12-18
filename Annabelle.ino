@@ -1190,15 +1190,31 @@ static int pushAnnabelleStatusToSerial(Stream &out) {
 //   (dt UTC epoch; C, %, %, hPa, mm in 3 h, % chance of rain, m/s, OpenWeather condition id)
 // ageSec: seconds since the download, so Annabelle's clock (not UTC) never comes into it.
 // A framework without the deserializer ignores the line (no deserializer matches it).
-static bool forecastToPiDue() {
+//
+// Only in a small reply (2026-12-18): the Pi deserializes each line before it reads the next (~0.5 s a
+// line) while the rest waits in its ~4 KB tty buffer, and the CP2104 has no flow control - a reply over
+// ~4.6 KB lost its tail. The forecast line is the long one and came last, so it was lost almost every
+// hour (Pi's forecast 10 h stale while Annabelle downloaded hourly). So it goes only when at most
+// FORECAST_MAX_OTHER_LINES other records go with it (~300 bytes each + status + forecast < 3 KB);
+// otherwise it waits for a quieter cycle - the queues are drained every cycle, so that is the next one.
+#define FORECAST_MAX_OTHER_LINES 4
+// The records the next AsyncData sends besides the status and forecast lines - the sum AsyncDataCount
+// reports. Taken before AsyncData drains the queues.
+static int asyncOtherPendingCount() {
+  return dataManager.getPendingQueueItemCount() + vitalSignsStore.pendingCount() + deviceIdentityStore.pendingCount()
+         + powerProfileStore.pendingCount() + gloriaDataQueue.pendingCount() + sensorSampleStore.pendingCount();
+}
+static bool forecastToPiDue(int otherLines) {
+  if (otherLines > FORECAST_MAX_OTHER_LINES) return false;
   if (serialNumber.length() == 0 || weatherForecastManager == nullptr) return false;
   const WeatherForecastExtended *e = weatherForecastManager->getExtendedForecast();
   return e != nullptr && e->count > 0 && e->downloads != annabelleStatus.forecast;
 }
 
 // Returns 1 when a line was sent, 0 otherwise (counted in AsyncData's reply like the other stores).
-static int pushForecastToSerial(Stream &out) {
-  if (!forecastToPiDue()) return 0;
+// otherLines: asyncOtherPendingCount() at the start of this AsyncData, before its queues were drained.
+static int pushForecastToSerial(Stream &out, int otherLines) {
+  if (!forecastToPiDue(otherLines)) return 0;
   const WeatherForecastExtended *e = weatherForecastManager->getExtendedForecast();
   out.print("WeatherForecastDeserializer#1#");
   out.print(serialNumber); out.print('#');
@@ -4017,9 +4033,8 @@ void loop() {
       // actually asks for the data with AsyncData.
       // + 1 when Annabelle's own status line will go too (pushAnnabelleStatusToSerial, 2026-11-01)
       // + 1 when the 5-day forecast line will go too (pushForecastToSerial, firmware 14)
-      Serial.println(dataManager.getPendingQueueItemCount() + vitalSignsStore.pendingCount() + deviceIdentityStore.pendingCount() + powerProfileStore.pendingCount()
-                     + gloriaDataQueue.pendingCount() + sensorSampleStore.pendingCount()
-                     + (annabelleStatusDue() ? 1 : 0) + (forecastToPiDue() ? 1 : 0));
+      int otherLines = asyncOtherPendingCount();
+      Serial.println(otherLines + (annabelleStatusDue() ? 1 : 0) + (forecastToPiDue(otherLines) ? 1 : 0));
       //
       // Per-type available/dropped/flash-health breakdown, added 2026-08-04
       // for capacity planning as device counts grow (many Daffodils, several
@@ -4066,6 +4081,7 @@ void loop() {
       Serial.flush();
     } else if (command.startsWith("AsyncData")) {
       secondsSinceLastAsyncData = 0;
+      int otherLinesAtStart = asyncOtherPendingCount();  // before the queues below drain (forecast size rule)
       currentPalette = asyncDataPalette;
       currentBlending = LINEARBLEND;
       ledShowDuration = 2000;
@@ -4143,7 +4159,7 @@ void loop() {
       int samplesDownloaded = sensorSampleStore.pushPendingToSerial(Serial);
       int statusDownloaded = pushAnnabelleStatusToSerial(Serial);
       // after the status line, so the Pi already has the telepathon "Annabelle" to put it in
-      int forecastDownloaded = pushForecastToSerial(Serial);
+      int forecastDownloaded = pushForecastToSerial(Serial, otherLinesAtStart);
 
       Serial.print("Ok-AsyncData#");
       Serial.print("DS="); Serial.print(dsDownloaded);
