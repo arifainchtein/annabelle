@@ -11,6 +11,7 @@
 //
 // In a header of its own for the same reason as HeardEntry.h (the IDE's auto-prototypes).
 #include <Arduino.h>
+#include <climits>
 #include <ArduinoJson.h>
 #include <GloriaData.h>
 #include <SensorSampleRecord.h>
@@ -94,10 +95,11 @@ public:
   // SensorSampleDeserializer#1#devicename#serial#secondsTime#sampleId#kind#role#driver#address#latitude#
   //   longitude#altitude#hdop#rssi#snr#heardEpoch#valueCount#id:value#id:value#...#
   // Oldest first. A value without a known driver is sent as "v<n>:value".
-  int pushPendingToSerial(Print &out) {
+  int pushPendingToSerial(Print &out, int maxRecords = INT_MAX) {  // at most maxRecords (2026-12-19)
     int sent = 0;
     if (!slots) return 0;
     for (int i = count - 1; i >= 0; i--) {
+      if (sent >= maxRecords) break;
       int at = (head - 1 - i + SAMPLE_STORE_SIZE) % SAMPLE_STORE_SIZE;
       StoredSample s;
       portENTER_CRITICAL(&mux);
@@ -214,9 +216,10 @@ public:
   //   wifiStatus#opMode#relay#pumpOn#auto#pumpFault#emergencyOpen#pumpReason#flowLpm#flowTotalL#sensors#
   //   sensorsMissing#latitude#longitude#altitude#batteryHot#batteryAlarmC#chargeStage#
   // (batteryHot, batteryAlarmC, chargeStage added 2026-12-10 at the end: the Pi only rejects a line with too few tokens)
-  int pushPendingToSerial(Print &out) {
+  int pushPendingToSerial(Print &out, int maxRecords = INT_MAX) {  // at most maxRecords (2026-12-19)
     int sent = 0;
     while (q) {
+      if (sent >= maxRecords) break;
       GloriaData d;
       portENTER_CRITICAL(&mux);
       bool have = n > 0;

@@ -69,7 +69,12 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 //      LoRa, resent until Chinampa reports no pause), and the pause shown inverted on the OLED like the USB
 //      jumper warning (also code 10, sump full); "Send test alert" (DEVICE_COMMAND_TEST_ALERT, code 14 for 5 min,
 //      the pump keeps running). Needs the web page (data/) uploaded too.
-const int firmwareVersion = 28;   // = the GitHub release (28: GloriaData chargeStage relayed to the Pi, 2026-12-10)
+// 29 = 2026-12-18: the 5-day forecast line goes to the Pi only in a small AsyncData reply (FORECAST_MAX_OTHER_LINES):
+//      replies over ~4.6 KB lost their tail in the Pi's tty buffer, so the forecast went 10 h stale there.
+// 30 = 2026-12-19: AsyncData sends at most n records ("AsyncData#<n>" from the Pi, 20 for a plain "AsyncData"),
+//      shared fairly across the queues; the rest stays queued, and "|Remaining=" on Ok-AsyncData says how many.
+//      A 10 h backlog in one reply made the Pi's PulseThread exit Hypothalamus every cycle.
+const int firmwareVersion = 30;   // = the GitHub release (30: AsyncData record limit, 2026-12-19)
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 
 // Display settings for 2.4" SSD1309 — same OLED hardware as Paula
@@ -1204,6 +1209,97 @@ static int asyncOtherPendingCount() {
   return dataManager.getPendingQueueItemCount() + vitalSignsStore.pendingCount() + deviceIdentityStore.pendingCount()
          + powerProfileStore.pendingCount() + gloriaDataQueue.pendingCount() + sensorSampleStore.pendingCount();
 }
+//
+// AsyncData record budget (2026-12-19). ASYNC_DATA_DEFAULT_MAX_RECORDS is for a Pi that sends a plain
+// "AsyncData"; the ceiling bounds whatever a Pi asks for (~300 bytes a record: 200 = ~60 KB, ~5 s at 115200).
+//
+#define ASYNC_DATA_DEFAULT_MAX_RECORDS 10  // ~10 s of Pi work at ~1 s a line: safe for the framework before 2026-12-19 too
+#define ASYNC_DATA_MAX_RECORDS_CEILING 200
+enum { ASYNC_TYPE_DS, ASYNC_TYPE_GLORIA, ASYNC_TYPE_SEEDLING, ASYNC_TYPE_CHINAMPA, ASYNC_TYPE_COMMA, ASYNC_TYPE_LANGLEY,
+       ASYNC_TYPE_VITAL, ASYNC_TYPE_IDENTITY, ASYNC_TYPE_POWER, ASYNC_TYPE_GLORIAPUMP, ASYNC_TYPE_SAMPLES, ASYNC_TYPE_COUNT };
+// The record sources, in the order AsyncData always sent them: RAM queues, then their flash overflow, then
+// the per-device stores. asyncSourceType maps each one to its "Ok-AsyncData#" counter.
+#define ASYNC_SOURCE_COUNT 17
+static const uint8_t asyncSourceType[ASYNC_SOURCE_COUNT] = {
+  ASYNC_TYPE_GLORIA, ASYNC_TYPE_DS, ASYNC_TYPE_CHINAMPA, ASYNC_TYPE_SEEDLING, ASYNC_TYPE_COMMA,
+  ASYNC_TYPE_DS, ASYNC_TYPE_GLORIA, ASYNC_TYPE_SEEDLING, ASYNC_TYPE_CHINAMPA, ASYNC_TYPE_COMMA,
+  ASYNC_TYPE_LANGLEY, ASYNC_TYPE_LANGLEY,
+  ASYNC_TYPE_VITAL, ASYNC_TYPE_IDENTITY, ASYNC_TYPE_POWER, ASYNC_TYPE_GLORIAPUMP, ASYNC_TYPE_SAMPLES };
+static int asyncSourcePending(int source) {
+  switch (source) {
+    case 0: return dataManager.getGloriaQueueCount();
+    case 1: return dataManager.getDSDQueueCount();
+    case 2: return dataManager.getChinampaQueueCount();
+    case 3: return dataManager.getSeedlingQueueCount();
+    case 4: return dataManager.getCommaQueueCount();
+    case 5: return dataManager.getDSDOverflowCount();
+    case 6: return dataManager.getGloriaOverflowCount();
+    case 7: return dataManager.getSeedlingOverflowCount();
+    case 8: return dataManager.getChinampaOverflowCount();
+    case 9: return dataManager.getCommaOverflowCount();
+    case 10: return dataManager.getLangleyQueueCount();
+    case 11: return dataManager.getLangleyOverflowCount();
+    case 12: return vitalSignsStore.pendingCount();
+    case 13: return deviceIdentityStore.pendingCount();
+    case 14: return powerProfileStore.pendingCount();
+    case 15: return gloriaDataQueue.pendingCount();
+    case 16: return sensorSampleStore.pendingCount();
+  }
+  return 0;
+}
+static int asyncSourcePush(int source, int maxRecords) {
+  if (maxRecords <= 0) return 0;
+  switch (source) {
+    case 0: return dataManager.processGloriaQueue(maxRecords);
+    case 1: return dataManager.processDigitalStablesDataQueue(maxRecords);
+    case 2: return dataManager.processChinampaDataQueue(maxRecords);
+    case 3: return dataManager.processSeedlingMonitorDataQueue(maxRecords);
+    case 4: return dataManager.processCommaRecordQueue(maxRecords);
+    case 5: return dataManager.processDSDOverflow(maxRecords);
+    case 6: return dataManager.processGloriaOverflow(maxRecords);
+    case 7: return dataManager.processSeedlingOverflow(maxRecords);
+    case 8: return dataManager.processChinampaOverflow(maxRecords);
+    case 9: return dataManager.processCommaOverflow(maxRecords);
+    case 10: return dataManager.processLangleyQueue(maxRecords);
+    case 11: return dataManager.processLangleyOverflow(maxRecords);
+    case 12: return vitalSignsStore.pushPendingToSerial(Serial, maxRecords);
+    case 13: return deviceIdentityStore.pushPendingToSerial(Serial, maxRecords);
+    case 14: return powerProfileStore.pushPendingToSerial(Serial, maxRecords);
+    case 15: return gloriaDataQueue.pushPendingToSerial(Serial, maxRecords);
+    case 16: return sensorSampleStore.pushPendingToSerial(Serial, maxRecords);
+  }
+  return 0;
+}
+// Sends at most `limit` records, shared fairly: first every source with records gets an equal share of the
+// limit (so one device's flash backlog cannot hold back everyone else's fresh data), then what is left of
+// the limit goes to the sources that still have records, in order. Adds each record to its type's count in
+// downloaded[] and returns the total sent.
+static int asyncPushRecords(int limit, int *downloaded) {  // downloaded: ASYNC_TYPE_COUNT counters (a pointer: the IDE's auto-prototype goes above the enum)
+  int pending[ASYNC_SOURCE_COUNT];
+  int active = 0;
+  for (int s = 0; s < ASYNC_SOURCE_COUNT; s++) {
+    pending[s] = asyncSourcePending(s);
+    if (pending[s] > 0) active++;
+  }
+  int sent = 0;
+  if (active == 0 || limit <= 0) return 0;
+  int share = limit / active;
+  if (share < 1) share = 1;
+  for (int pass = 0; pass < 2 && sent < limit; pass++) {
+    for (int s = 0; s < ASYNC_SOURCE_COUNT && sent < limit; s++) {
+      if (pending[s] <= 0) continue;
+      int want = limit - sent;
+      if (pass == 0 && want > share) want = share;
+      if (want > pending[s]) want = pending[s];
+      int n = asyncSourcePush(s, want);
+      pending[s] -= n;
+      sent += n;
+      downloaded[asyncSourceType[s]] += n;
+      yield();
+    }
+  }
+  return sent;
+}
 static bool forecastToPiDue(int otherLines) {
   if (otherLines > FORECAST_MAX_OTHER_LINES) return false;
   if (serialNumber.length() == 0 || weatherForecastManager == nullptr) return false;
@@ -1212,7 +1308,8 @@ static bool forecastToPiDue(int otherLines) {
 }
 
 // Returns 1 when a line was sent, 0 otherwise (counted in AsyncData's reply like the other stores).
-// otherLines: asyncOtherPendingCount() at the start of this AsyncData, before its queues were drained.
+// otherLines: the records this AsyncData reply carries besides the status line (2026-12-19; was the
+// pending count before the queues were drained, when a reply carried all of them).
 static int pushForecastToSerial(Stream &out, int otherLines) {
   if (!forecastToPiDue(otherLines)) return 0;
   const WeatherForecastExtended *e = weatherForecastManager->getExtendedForecast();
@@ -4081,85 +4178,46 @@ void loop() {
       Serial.flush();
     } else if (command.startsWith("AsyncData")) {
       secondsSinceLastAsyncData = 0;
-      int otherLinesAtStart = asyncOtherPendingCount();  // before the queues below drain (forecast size rule)
       currentPalette = asyncDataPalette;
       currentBlending = LINEARBLEND;
       ledShowDuration = 2000;
       runLedShow = true;
-      // Peeked before each process*Queue() drains it, so we can report how
-      // many records this call actually relayed -- see conversation
-      // 2026-08-04 (the "how many available vs downloaded" diagnostic).
-      int gloriaDownloaded = 0, dsDownloaded = 0, chinampaDownloaded = 0;
-      int seedlingDownloaded = 0, commaDownloaded = 0, langleyDownloaded = 0;
-      if (gloriaTankFlowPumpNewData) {
-        gloriaDownloaded = dataManager.getGloriaQueueCount();
-        dataManager.processGloriaQueue();
-        gloriaTankFlowPumpNewData = false;
+      //
+      // At most `limit` records per reply (2026-12-19). The Pi asks "AsyncData#<n>" with the n it can
+      // deserialize before its pulse needs the serial thread back; the rest stays queued (RAM, then the
+      // flash overflow tier) for the next AsyncData, ~10 s later. Before this, a 10 h backlog (1457
+      // records, ~400 KB) went in one reply: the Pi needs ~1 s a record, so PulseThread's 30 s stop wait
+      // ran out and it exited Hypothalamus, every cycle, and each try took the records off the queues.
+      // A plain "AsyncData" (framework before 2026-12-19) gets ASYNC_DATA_DEFAULT_MAX_RECORDS.
+      //
+      int limit = ASYNC_DATA_DEFAULT_MAX_RECORDS;
+      int hashAt = command.indexOf('#');
+      if (hashAt > 0) {
+        limit = command.substring(hashAt + 1).toInt();
+        if (limit < 0) limit = 0;
+        if (limit > ASYNC_DATA_MAX_RECORDS_CEILING) limit = ASYNC_DATA_MAX_RECORDS_CEILING;
       }
-      if (digitalStablesDataNewData) {
-        dsDownloaded = dataManager.getDSDQueueCount();
-        dataManager.processDigitalStablesDataQueue();
-        dataManager.clearAllDSDData();
-        digitalStablesDataNewData = false;
-      }
-      if (chinampaDataNewData) {
-        chinampaDownloaded = dataManager.getChinampaQueueCount();
-        dataManager.processChinampaDataQueue();
-        dataManager.clearAllChinampaData();
-        chinampaDataNewData = false;
-      }
-      if (seedlingMonitoringDataNewData) {
-        seedlingDownloaded = dataManager.getSeedlingQueueCount();
-        dataManager.processSeedlingMonitorDataQueue();
-        seedlingMonitoringDataNewData = false;
-      }
-      if (commaDataNewData) {
-        commaDownloaded = dataManager.getCommaQueueCount();
-        dataManager.processCommaRecordQueue();
-        dataManager.clearAllCommaRecords();
-        commaDataNewData = false;
-      }
-      // Overflow tiers are independent of the *NewData flags above (which
-      // only track "did a fresh LoRa packet arrive this cycle") -- overflow
-      // can hold backlog even when nothing new came in this cycle, so always
-      // check every type's overflow, not just when new data triggered the
-      // RAM path for that type.
-      int dsOverflowDownloaded = dataManager.getDSDOverflowCount();
-      dataManager.processDSDOverflow();
-      dsDownloaded += dsOverflowDownloaded;
-
-      int gloriaOverflowDownloaded = dataManager.getGloriaOverflowCount();
-      dataManager.processGloriaOverflow();
-      gloriaDownloaded += gloriaOverflowDownloaded;
-
-      int seedlingOverflowDownloaded = dataManager.getSeedlingOverflowCount();
-      dataManager.processSeedlingOverflow();
-      seedlingDownloaded += seedlingOverflowDownloaded;
-
-      int chinampaOverflowDownloaded = dataManager.getChinampaOverflowCount();
-      dataManager.processChinampaOverflow();
-      chinampaDownloaded += chinampaOverflowDownloaded;
-
-      int commaOverflowDownloaded = dataManager.getCommaOverflowCount();
-      dataManager.processCommaOverflow();
-      commaDownloaded += commaOverflowDownloaded;
-      if (langleyDataNewData) {
-        langleyDownloaded = dataManager.getLangleyQueueCount();
-        dataManager.processLangleyQueue();
-        langleyDataNewData = false;
-      }
-      int langleyOverflowDownloaded = dataManager.getLangleyOverflowCount();
-      dataManager.processLangleyOverflow();
-      langleyDownloaded += langleyOverflowDownloaded;
-      // Counted in AsyncDataCount's total above, so AnnabelleReader's line bound includes them
-      int vitalDownloaded = vitalSignsStore.pushPendingToSerial(Serial);
-      int identityDownloaded = deviceIdentityStore.pushPendingToSerial(Serial);
-      int powerDownloaded = powerProfileStore.pushPendingToSerial(Serial);
-      int gloriaPumpDownloaded = gloriaDataQueue.pushPendingToSerial(Serial);
-      int samplesDownloaded = sensorSampleStore.pushPendingToSerial(Serial);
+      int downloaded[ASYNC_TYPE_COUNT] = {0};
+      int recordsSent = asyncPushRecords(limit, downloaded);
+      // a *NewData flag stays up while its RAM queue still holds records (they go in the next AsyncData)
+      if (digitalStablesDataNewData && downloaded[ASYNC_TYPE_DS] > 0) dataManager.clearAllDSDData();
+      if (chinampaDataNewData && downloaded[ASYNC_TYPE_CHINAMPA] > 0) dataManager.clearAllChinampaData();
+      gloriaTankFlowPumpNewData = dataManager.getGloriaQueueCount() > 0;
+      digitalStablesDataNewData = dataManager.getDSDQueueCount() > 0;
+      chinampaDataNewData = dataManager.getChinampaQueueCount() > 0;
+      seedlingMonitoringDataNewData = dataManager.getSeedlingQueueCount() > 0;
+      commaDataNewData = dataManager.getCommaQueueCount() > 0;
+      langleyDataNewData = dataManager.getLangleyQueueCount() > 0;
+      int dsDownloaded = downloaded[ASYNC_TYPE_DS], gloriaDownloaded = downloaded[ASYNC_TYPE_GLORIA];
+      int seedlingDownloaded = downloaded[ASYNC_TYPE_SEEDLING], chinampaDownloaded = downloaded[ASYNC_TYPE_CHINAMPA];
+      int commaDownloaded = downloaded[ASYNC_TYPE_COMMA], langleyDownloaded = downloaded[ASYNC_TYPE_LANGLEY];
+      int vitalDownloaded = downloaded[ASYNC_TYPE_VITAL], identityDownloaded = downloaded[ASYNC_TYPE_IDENTITY];
+      int powerDownloaded = downloaded[ASYNC_TYPE_POWER], gloriaPumpDownloaded = downloaded[ASYNC_TYPE_GLORIAPUMP];
+      int samplesDownloaded = downloaded[ASYNC_TYPE_SAMPLES];
       int statusDownloaded = pushAnnabelleStatusToSerial(Serial);
       // after the status line, so the Pi already has the telepathon "Annabelle" to put it in
-      int forecastDownloaded = pushForecastToSerial(Serial, otherLinesAtStart);
+      int forecastDownloaded = pushForecastToSerial(Serial, recordsSent);
+      int recordsRemaining = asyncOtherPendingCount();
 
       Serial.print("Ok-AsyncData#");
       Serial.print("DS="); Serial.print(dsDownloaded);
@@ -4175,6 +4233,8 @@ void loop() {
       Serial.print("|Forecast="); Serial.print(forecastDownloaded);
       Serial.print("|GloriaPump="); Serial.print(gloriaPumpDownloaded);
       Serial.print("|Samples="); Serial.print(samplesDownloaded);
+      // records still queued after this reply (2026-12-19): the Pi keeps asking while it is > 0
+      Serial.print("|Remaining="); Serial.print(recordsRemaining);
       //
       // Reset diagnostics ride on the AsyncData terminator so the Hypothalamus
       // records them every Async Cycle (generic to any microcontroller):
