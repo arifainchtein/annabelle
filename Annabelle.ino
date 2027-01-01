@@ -74,7 +74,12 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 // 30 = 2026-12-19: AsyncData sends at most n records ("AsyncData#<n>" from the Pi, 20 for a plain "AsyncData"),
 //      shared fairly across the queues; the rest stays queued, and "|Remaining=" on Ok-AsyncData says how many.
 //      A 10 h backlog in one reply made the Pi's PulseThread exit Hypothalamus every cycle.
-const int firmwareVersion = 30;   // = the GitHub release (30: AsyncData record limit, 2026-12-19)
+// 31 = 2027-01-01: /Telepathons outgrew its 8 KB buffer ("reply too big", the page stood still): the radio statistics
+//      now go only to the Diagnostics tab (?diag=1, without the cards), junk rows send only what the pile shows, and
+//      the rows go in parts (?from=N, "next") that the page puts together.
+//      Web reply arena 10 KB, was 16. Rain sensor labels; a Gloria without pump / flow meter shows neither.
+//      Needs the web page (data/) uploaded too.
+const int firmwareVersion = 31;   // = the GitHub release
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 
 // Display settings for 2.4" SSD1309 — same OLED hardware as Paula
@@ -721,8 +726,10 @@ void noteGloriaPacket(const GloriaTankFlowPumpData &d, bool ok) {
 // Gloria solar pump controller (GloriaData, 2026-11-26) - CARD_GLORIA_PUMP, telepathons.js type 11
 void noteGloriaDataPacket(const GloriaData &d, bool ok) {
   float v[] = { d.batteryVoltage, d.batteryCurrentMa, d.solarVoltage, d.solarCurrentMa,
-                (float)(d.pumpOn | (d.autoMode << 1) | (d.pumpFault << 2) | (d.emergencyOpen << 3) | (d.batteryHot << 4)),
-                d.flowRateLpm, d.flowTotalLitres, clockOffset(d.secondsTime), d.sleepTime };
+                // no pump (notFitted bit 0): nothing to show, except the battery alarm, which is in the same value
+                (d.notFitted & 1) ? (d.batteryHot ? 32 + 16.0f : NAN)
+                  : (float)(d.pumpOn | (d.autoMode << 1) | (d.pumpFault << 2) | (d.emergencyOpen << 3) | (d.batteryHot << 4)),
+                (d.notFitted & 2) ? NAN : d.flowRateLpm, (d.notFitted & 2) ? NAN : d.flowTotalLitres, clockOffset(d.secondsTime), d.sleepTime };
   static_assert(sizeof(v) / sizeof(v[0]) <= CARD_VALUES, "more values than a HeardCard holds");
   nextCardVia = viaFromSentBy(d.sentbyarray);
   noteCard(d.devicename, sizeof(d.devicename), d.serialnumberarray, "Gloria", CARD_GLORIA_PUMP, ok, (int)d.rssi, d.snr, v, 9);
@@ -905,7 +912,14 @@ static void serialHex(const uint8_t *s, char out[17]) {
 }
 
 // /Telepathons JSON. Copies the rows under the lock, builds the JSON outside it.
-void fillTelepathonsJson(JsonDocument &json) {
+// diag: for the Diagnostics tab - the radio statistics, and the rows without their cards. Both together
+// no longer fit the reply buffer (2027-01-01).
+// from: the first row to send. A device with all its cards takes up to ~1.25 KB and there can be 24, so a reply takes
+// rows up to TELEPATHONS_REPLY_BYTES (estimated) and gives the next row as "next"; the page asks for that one.
+#define TELEPATHONS_REPLY_BYTES 6400
+#define TELEPATHONS_ROW_BYTES 1250
+#define TELEPATHONS_SHORT_ROW_BYTES 190  // junk, and every row with diag
+void fillTelepathonsJson(JsonDocument &json, bool diag, int from) {
   int n;
   portENTER_CRITICAL(&heardMux);
   n = heardCount;
@@ -945,6 +959,7 @@ void fillTelepathonsJson(JsonDocument &json) {
   json["now"] = heardNow();
   json["uptimeSec"] = millis() / 1000;
   weatherJson(json["weather"].to<JsonObject>());
+  if (diag) {
   // Radio listening statistics since boot - see RadioStats. deafPct: share of the uptime the radio
   // was not receiving (processing a packet, or sending).
   JsonObject radio = json["radio"].to<JsonObject>();
@@ -1025,9 +1040,16 @@ void fillTelepathonsJson(JsonDocument &json) {
     e.add(c.rssi);
     e.add(c.snrQ / 4.0);
   }
+  }  // diag
   JsonArray rows = json["telepathons"].to<JsonArray>();
-  for (int i = 0; i < n; i++) {
+  int bytes = 0;
+  for (int i = from > 0 ? from : 0; i < n; i++) {
     HeardSummary &s = heardSummaries[i];
+    bytes += s.okCount && !diag ? TELEPATHONS_ROW_BYTES : TELEPATHONS_SHORT_ROW_BYTES;
+    if (bytes > TELEPATHONS_REPLY_BYTES) {
+      json["next"] = i;
+      break;
+    }
     JsonObject r = rows.add<JsonObject>();
     char sn[17];
     serialHex(s.serial, sn);
@@ -1037,16 +1059,18 @@ void fillTelepathonsJson(JsonDocument &json) {
     r["serial"] = sn;
     r["kind"] = s.kind;
     r["real"] = s.okCount > 0;
-    r["okCount"] = s.okCount;
     r["badCount"] = s.badCount;
     r["lastEpoch"] = s.lastEpoch;
     r["rssi"] = s.rssi;
-    r["snr"] = s.snr;
     r["cards"] = s.histLen;
+    if (!s.okCount) continue;  // junk: nothing more is shown
+    r["okCount"] = s.okCount;
+    r["snr"] = s.snr;
+    if (diag) continue;
     // Junk rows (no packet ever checked out) send no card - their names and counts are enough for
     // the pile, and leaving 15+ junk cards out keeps this reply small enough to always fit in memory
     // (2026-10-16: it was being cut off after several hours). Their cards stay on /TelepathonHistory.
-    if (s.histLen && s.okCount > 0) {
+    if (s.histLen) {
       cardJson(r["front"].to<JsonObject>(), s.front);
       // The newest data and vital signs cards when the front isn't already that card.
       bool hasData, hasVital, hasLink;

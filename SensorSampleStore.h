@@ -144,7 +144,8 @@ public:
   void toJson(JsonDocument &json) {
     JsonArray list = json["samples"].to<JsonArray>();
     if (!slots) return;
-    for (int i = 0; i < count; i++) {
+    // The newest 8 only (2027-01-01): 12 soil samples with 8 values each do not fit the 8 KB reply buffer
+    for (int i = 0; i < count && i < 8; i++) {
       StoredSample s;
       portENTER_CRITICAL(&mux);
       s = slots[(head - 1 - i + SAMPLE_STORE_SIZE) % SAMPLE_STORE_SIZE];

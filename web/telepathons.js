@@ -34,8 +34,9 @@ var CARD_TYPES = {
 };
 
 // Gloria's pump bits (noteGloriaDataPacket): 1 on, 2 AUTO, 4 dry-run fault, 8 emergency switch open,
-// 16 battery at or above its alarm temperature (2026-12-10)
+// 16 battery at or above its alarm temperature (2026-12-10), 32 no pump fitted (no value at all unless 16 is set)
 function pumpText(v) {
+    if (v & 32) return '<span class="bad">BATTERY TOO HOT</span>';  // no pump on this Gloria: sent only for the alarm
     var t = (v & 1 ? "ON" : "off") + ", " + (v & 2 ? "AUTO" : "MANUAL");
     if (v & 4) t += ', <span class="bad">stopped: no flow</span>';
     if (v & 8) t += ', <span class="bad">emergency switch open</span>';
@@ -49,7 +50,11 @@ function pumpText(v) {
 var SAMPLE_DRIVERS = [
     { name: "Soil 7-in-1 probe", f: [["Moisture", "%", 1], ["Soil temperature", "°C", 1], ["pH", "", 1], ["EC", "uS/cm", 0],
         ["Nitrogen", "mg/kg", 0], ["Phosphorus", "mg/kg", 0], ["Potassium", "mg/kg", 0], ["Salt", "", 0]] },
-    { name: "Renke DO probe", f: [["DO saturation", "%", 1], ["Dissolved oxygen", "mg/L", 2], ["Water temperature", "°C", 1]] }
+    { name: "Renke DO probe", f: [["DO saturation", "%", 1], ["Dissolved oxygen", "mg/L", 2], ["Water temperature", "°C", 1]] },
+    { name: "Sensor converter", f: [] },
+    { name: "Ultrasonic DYP-A02", f: [["Distance", "mm", 0], ["Air temperature", "°C", 1]] },
+    { name: "Temperature + moisture probe", f: [["Moisture", "%", 1], ["Temperature", "°C", 1]] },
+    { name: "Rain sensor", f: [["Rain total", "mm", 1], ["Rain today", "mm", 1], ["Rain rate", "mm/h", 1], ["Rain last 10 min", "mm", 1], ["Rain last hour", "mm", 1], ["Raining", "", 0]] }
 ];
 var SAMPLE_ROLES = ["", "Rain", "Soil reference", "Soil test"];
 var SAMPLE_KINDS = ["monitor", "spot sample", "bench test"];
@@ -418,6 +423,7 @@ function showTab(diag) {
     document.getElementById("tab-btn-diag").classList.toggle("active", diag);
     try { localStorage.setItem("annabelleTab", diag ? "diag" : "devices"); } catch (e) { }
     render();
+    poll();  // the two tabs ask for different things (firmware 31)
 }
 
 // "12 (4.1/h)" - a count since boot and its hourly rate
@@ -446,7 +452,7 @@ function likelySource(rssi) {
 function renderDiagnostics() {
     var r = last.radio, up = last.uptimeSec;
     var el = document.getElementById("diag-radio");
-    if (!r) { el.innerHTML = "<h5>Radio</h5>This Annabelle firmware has no radio statistics."; return; }
+    if (!r) { el.innerHTML = "<h5>Radio</h5>Loading..."; return; }
     var reads = r.rxPackets + r.noPacket;
     el.innerHTML = "<h5>Radio <small style=\"font-size:13px;color:#6c757d\">since Annabelle started, " + fmtDuration(up) + " ago</small></h5>"
         + drow("Not listening", flag(r.deafPct + "%", r.deafPct >= 10), "Share of the time the radio was not receiving: handling a packet, or sending")
@@ -718,15 +724,32 @@ document.addEventListener("touchend", function (e) {
     touchKey = touchX = null;
 }, { passive: true });
 
+// The device list comes in parts since firmware 31: "next" is the first row that did not fit, asked for with
+// ?from=. Resolves to one reply with every row, or null when the other tab was opened or Annabelle stayed busy.
+function fetchTelepathons(diag, from, all, tries) {
+    if (diag !== diagOpen) return Promise.resolve(null);
+    return fetch("/Telepathons?from=" + from + (diag ? "&diag=1" : ""), { cache: "no-store" }).then(function (r) {
+        // 503 = Annabelle is still sending another reply (one at a time, fixed memory) - ask again shortly
+        if (r.status === 503) {
+            if (tries >= 8) {
+                document.getElementById("status").textContent = "Annabelle is busy - retrying...";
+                return null;
+            }
+            return new Promise(function (ok) { setTimeout(ok, 1500); }).then(function () { return fetchTelepathons(diag, from, all, tries + 1); });
+        }
+        return r.json().then(function (j) {
+            if (all) { all.telepathons = all.telepathons.concat(j.telepathons); } else all = j;
+            return j.next > from ? fetchTelepathons(diag, j.next, all, 0) : all;
+        });
+    });
+}
+
 function poll() {
-    fetch("/Telepathons", { cache: "no-store" })
-        .then(function (r) {
-            // 503 = Annabelle is still sending another reply (one at a time, fixed memory) - ask again shortly
-            if (r.status === 503) { setTimeout(poll, 1500); return null; }
-            return r.json();
-        })
+    // ?diag=1 (firmware 31): the radio statistics, and the devices without their cards
+    var diag = diagOpen;
+    fetchTelepathons(diag, 0, null, 0)
         .then(function (j) {
-            if (!j) return;
+            if (!j || diag !== diagOpen) return;  // the other tab was opened meanwhile
             last = j;
             lastFetchMs = Date.now();
             // Forget browsing state for rows that were reused for another device.
