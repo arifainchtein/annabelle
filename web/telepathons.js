@@ -279,6 +279,33 @@ function row(label, value) {
     return '<div class="hc-row"><span>' + label + "</span><span>" + value + "</span></div>";
 }
 
+// The newest sample of every RS485 sensor, by device name (/SensorSamples, firmware 32): Annabelle names the values
+// and their units herself. Empty on older firmware - the sample cards are used then.
+var samples = {};
+function fetchSamples(tries) {
+    fetch("/SensorSamples", { cache: "no-store" }).then(function (r) {
+        if (r.status === 503 && tries < 5) { setTimeout(function () { fetchSamples(tries + 1); }, 1500); return null; }
+        return r.ok ? r.json() : null;
+    }).then(function (j) {
+        if (!j || !j.samples) return;
+        samples = {};
+        j.samples.forEach(function (s) { (samples[s.device] = samples[s.device] || []).push(s); });
+        Object.keys(samples).forEach(function (d) { samples[d].sort(function (a, b) { return a.addr - b.addr; }); });
+        render();
+    }).catch(function () { });
+}
+function sampleSections(list, nowSec) {
+    return list.map(function (s) {
+        var role = s.role === "rain" ? " · Rain" : s.role === "soilref" ? " · Soil reference" : s.role === "soiltest" ? " · Soil test" : "";
+        return '<div class="hc-sub">' + esc(s.sensor) + " " + s.addr + role + (s.kind === "monitor" ? "" : " · " + esc(s.kind)) + " · " + fmtAgo(Math.max(0, nowSec - s.heard)) + "</div>"
+            + s.values.map(function (v) {
+                var text = v.v === undefined || v.v === null ? "no reading" : v.id === "wet" ? (v.v ? "yes" : "no")
+                    : Number(v.v).toFixed(v.dec === undefined ? 2 : v.dec) + (v.units ? " " + esc(v.units === "C" ? "°C" : v.units) : "");
+                return row(esc(v.label || v.id), text);
+            }).join("");
+    }).join("");
+}
+
 function navKey(t) { return t.row + ":" + t.gen; }
 
 // One card's values for one tab, under a small heading saying which packet they came from.
@@ -337,7 +364,9 @@ function cardBody(t, card, nowSec, isFront) {
         if (rx) body += row("Received", rx.via ? '<span class="tp-via">via ' + esc(rx.via) + "</span>" : "direct from the device");
     }
     if (tab === "s" && t.fn && isFront) body += functionRows(t);
-    cards.forEach(function (c) { if (c) body += tabSection(c, tab, nowSec); });
+    var own = isFront && samples[t.name];
+    cards.forEach(function (c) { if (c && !(own && c.ty === 12)) body += tabSection(c, tab, nowSec); });
+    if (own && tab === "s") body += sampleSections(own, nowSec);
     if (!body) body = '<div class="hc-empty">' + (isFront ? "Nothing on " + TAB_NAMES[tab] + " heard yet" : "No " + TAB_NAMES[tab] + " values in this packet") + "</div>";
     return html + '<div class="hc-body">' + body + "</div>";
 }
@@ -758,6 +787,7 @@ function poll() {
             Object.keys(nav).forEach(function (k) { if (!live[k]) delete nav[k]; });
             document.getElementById("status").textContent = "";
             render();
+            if (!diag) fetchSamples(0);
         })
         .catch(function () {
             document.getElementById("status").textContent = "Cannot reach Annabelle - retrying...";

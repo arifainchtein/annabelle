@@ -79,7 +79,9 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 //      the rows go in parts (?from=N, "next") that the page puts together.
 //      Web reply arena 10 KB, was 16. Rain sensor labels; a Gloria without pump / flow meter shows neither.
 //      Needs the web page (data/) uploaded too.
-const int firmwareVersion = 31;   // = the GitHub release
+// 32 = 2027-01-01: sensor converter samples (flow, pressure or tank level, water temperature) and the ultrasonic's water
+//      level; the card's Sensors tab shows every sensor of a device (/SensorSamples); notFitted goes to the Pi.
+const int firmwareVersion = 32;   // = the GitHub release
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 
 // Display settings for 2.4" SSD1309 — same OLED hardware as Paula

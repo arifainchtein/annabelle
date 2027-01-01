@@ -15,6 +15,7 @@
 #include <ArduinoJson.h>
 #include <GloriaData.h>
 #include <SensorSampleRecord.h>
+#include <SensorSampleValues.h>
 #include <ModbusSensorBus.h>
 #include "DeviceSerial.h"
 
@@ -125,14 +126,14 @@ public:
       out.print('#'); out.print(r.rssi, 0);
       out.print('#'); out.print(r.snr, 1);
       out.print('#'); out.print(s.heardEpoch);
-      uint8_t n = r.valueCount > SENSOR_SAMPLE_VALUES ? SENSOR_SAMPLE_VALUES : r.valueCount;
+      SensorSampleValueInfo vi;
+      uint8_t n = 0;
+      for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) n += sensorSampleValueInfo(r, drv, k, vi) ? 1 : 0;
       out.print('#'); out.print(n);
-      for (uint8_t k = 0; k < n; k++) {
-        out.print('#');
-        if (drv && k < drv->valueCount) out.print(drv->values[k].id);
-        else { out.print('v'); out.print(k); }
-        out.print(':');
-        printFloatOrNan(out, r.values[k], drv && k < drv->valueCount ? drv->values[k].decimals + 1 : 3);
+      for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) {
+        if (!sensorSampleValueInfo(r, drv, k, vi)) continue;
+        out.print('#'); out.print(vi.id);
+        out.print(':'); printFloatOrNan(out, r.values[k], vi.decimals + 1);
       }
       out.println('#');
       sent++;
@@ -144,12 +145,22 @@ public:
   void toJson(JsonDocument &json) {
     JsonArray list = json["samples"].to<JsonArray>();
     if (!slots) return;
-    // The newest 8 only (2027-01-01): 12 soil samples with 8 values each do not fit the 8 KB reply buffer
-    for (int i = 0; i < count && i < 8; i++) {
+    // The newest sample of each sensor, newest first, 8 at most (2027-01-01): 12 soil samples with 8 values each do
+    // not fit the 8 KB reply buffer
+    int sent = 0;
+    for (int i = 0; i < count && sent < 8; i++) {
       StoredSample s;
+      bool older = false;
       portENTER_CRITICAL(&mux);
       s = slots[(head - 1 - i + SAMPLE_STORE_SIZE) % SAMPLE_STORE_SIZE];
+      for (int j = 0; j < i && !older; j++) {
+        const SensorSampleRecord &o = slots[(head - 1 - j + SAMPLE_STORE_SIZE) % SAMPLE_STORE_SIZE].r;
+        older = s.r.kind == SAMPLE_MONITOR && o.kind == SAMPLE_MONITOR && o.sensorAddress == s.r.sensorAddress
+                && memcmp(o.serialnumberarray, s.r.serialnumberarray, 8) == 0;
+      }
       portEXIT_CRITICAL(&mux);
+      if (older) continue;
+      sent++;
       const SensorSampleRecord &r = s.r;
       const ModbusSensorDriver *drv = sampleDriver(r);
       JsonObject o = list.add<JsonObject>();
@@ -172,17 +183,14 @@ public:
       o["hdop"] = r.hdop;
       o["rssi"] = r.rssi;
       JsonArray vals = o["values"].to<JsonArray>();
-      uint8_t n = r.valueCount > SENSOR_SAMPLE_VALUES ? SENSOR_SAMPLE_VALUES : r.valueCount;
-      for (uint8_t v = 0; v < n; v++) {
+      for (uint8_t v = 0; v < SENSOR_SAMPLE_VALUES; v++) {
+        SensorSampleValueInfo vi;
+        if (!sensorSampleValueInfo(r, drv, v, vi)) continue;
         JsonObject vo = vals.add<JsonObject>();
-        if (drv && v < drv->valueCount) {
-          vo["id"] = drv->values[v].id;
-          vo["label"] = drv->values[v].label;
-          vo["units"] = drv->values[v].units;
-          vo["dec"] = drv->values[v].decimals;
-        } else {
-          vo["id"] = String("v") + v;
-        }
+        vo["id"] = vi.id;
+        vo["label"] = vi.label;
+        vo["units"] = vi.units;
+        vo["dec"] = vi.decimals;
         if (!isnan(r.values[v])) vo["v"] = r.values[v];
       }
     }
@@ -215,8 +223,9 @@ public:
   // GloriaDataDeserializer#1#devicename#shortname#serial#secondsTime#batteryV#batterymA#solarV#solarmA#
   //   runtimeH#overnightmAh#temperature#batteryTemperature#rtcBatV#chemistry#rssi#snr#operatingStatus#sleep#
   //   wifiStatus#opMode#relay#pumpOn#auto#pumpFault#emergencyOpen#pumpReason#flowLpm#flowTotalL#sensors#
-  //   sensorsMissing#latitude#longitude#altitude#batteryHot#batteryAlarmC#chargeStage#
-  // (batteryHot, batteryAlarmC, chargeStage added 2026-12-10 at the end: the Pi only rejects a line with too few tokens)
+  //   sensorsMissing#latitude#longitude#altitude#batteryHot#batteryAlarmC#chargeStage#notFitted#
+  // (batteryHot, batteryAlarmC, chargeStage added 2026-12-10 at the end: the Pi only rejects a line with too few tokens;
+  // notFitted 2027-01-01: bit 0 no pump, bit 1 no flow meter of its own)
   int pushPendingToSerial(Print &out, int maxRecords = INT_MAX) {  // at most maxRecords (2026-12-19)
     int sent = 0;
     while (q) {
@@ -268,6 +277,7 @@ public:
       out.print('#'); out.print(d.batteryHot);
       out.print('#'); out.print(d.batteryAlarmC, 1);
       out.print('#'); out.print(d.chargeStage);
+      out.print('#'); out.print(d.notFitted);
       out.println('#');
       sent++;
     }
